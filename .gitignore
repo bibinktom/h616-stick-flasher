@@ -1,0 +1,9 @@
+# Never commit firmware images — they are large and board-specific.
+*.img
+*.img.sha256
+*.sparse.img
+*.fex
+backups/
+
+__pycache__/
+*.pyc
