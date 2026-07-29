@@ -75,6 +75,10 @@ UDEV_RULE = (
 
 REQUIRED_TOOLS = ["xfel", "sunxi-fel", "fastboot", "adb", "img2simg"]
 
+# The OEM splash u-boot paints ~1 s before the boot animation. It lives on the
+# bootloader_a FAT volume, NOT in super — so flashing super never changes it.
+SPLASH_CHOICES = ("keep", "blank", "image")
+
 TMP_ON_DEVICE = "/data/local/tmp"
 
 
@@ -337,6 +341,10 @@ class Session:
     ref: Path | None = None           # this box's OWN stock super, for the vendor guard
     use_sudo: bool = field(default_factory=lambda: not udev_installed())
     backup: bool = False
+    # What to do about the OEM power-on splash. Default "keep": this is a general
+    # purpose flasher, so it does not touch anything you did not ask it to.
+    splash: str = "keep"
+    splash_source: Path | None = None
     backup_dir: Path = field(default_factory=lambda: IMAGE_DIR / "backups")
     allow_vendor_change: bool = False
 
@@ -684,8 +692,108 @@ class Session:
             "bootloader.")
         log("== fastboot cannot read the partition back, so this write is unverified; "
             "once it boots, use Network mode to confirm.")
+        if self.splash != "keep":
+            log("== the OEM splash was NOT touched: it is spliced into the box's own "
+                "bootloader volume, which must be read first, and fastboot cannot read.")
+            log("== do it over the network once the box is up (Network mode, or "
+                "h616_bootlogo.py directly).")
 
     # --------------------------------------------------- flash (network)
+    def flash_splash(self, log, prog=lambda p, t: None) -> None:
+        """Replace the OEM power-on splash on the bootloader resource partition.
+
+        Network only, and deliberately so: the bitmap is spliced into the box's
+        OWN bootloader volume along the existing FAT cluster chain, which means
+        reading that partition first — and fastboot cannot read. Writing a canned
+        bootloader image blind is the kind of guess the vendor guard exists to
+        prevent.
+
+        Not fatal on failure. The splash is cosmetic and sits outside the AVB
+        chain, so it must never cost you a firmware write.
+        """
+        if self.splash == "keep":
+            return
+        import h616_bootlogo as bl
+
+        try:
+            node = self.by_name("bootloader_a")
+        except CommandError:
+            log("!! no bootloader_a partition — leaving the splash alone")
+            return
+        psize = self.part_size(node)
+        work = self.backup_dir / f"bootlogo-{time.strftime('%Y%m%d-%H%M%S')}"
+        work.mkdir(parents=True, exist_ok=True)
+        orig = work / "bootloader_a.orig.img"
+
+        prog(2, "reading the bootloader partition…")
+        log(f"== boot splash: pulling {node} ({psize >> 20} MB) to {work}")
+        with open(orig, "wb") as fh:
+            proc = subprocess.Popen(["adb", "-s", self.dev, "exec-out", "su", "0",
+                                     "dd", f"if={node}", "bs=1M"],
+                                    stdout=fh, stderr=subprocess.DEVNULL)
+            proc.wait()
+        got = orig.stat().st_size
+        if got < psize:
+            log(f"!! pulled only {got} of {psize} bytes — leaving the splash alone")
+            return
+        if got > psize:
+            # `2>/dev/null` above is the HOST's stderr; the device's dd still
+            # prints its "32+0 records in…" summary, which lands in the file and
+            # would overrun the partition on the way back.
+            log(f"-- trimming {got - psize} trailing byte(s) of dd summary")
+            with open(orig, "r+b") as fh:
+                fh.truncate(psize)
+
+        image = orig.read_bytes()
+        try:
+            log("-- " + bl.describe(image))
+            template = bl.extract(image)
+            if self.splash == "blank":
+                new_bmp = bl.blank(template)
+            else:
+                if not (self.splash_source and Path(self.splash_source).is_file()):
+                    log("!! no splash image selected — leaving the splash alone")
+                    return
+                new_bmp = bl.from_image(template, Path(self.splash_source))
+            patched = bl.replace(image, new_bmp)
+        except bl.BootlogoError as e:
+            log(f"!! boot splash: {e}")
+            log("!! leaving the splash alone and continuing with the firmware flash")
+            return
+
+        new_img = work / "bootloader_a.new.img"
+        new_img.write_bytes(patched)
+        want = hashlib.sha256(patched).hexdigest()
+
+        prog(4, "writing the splash…")
+        staged = f"{TMP_ON_DEVICE}/bootres.img"
+        rc, out = self.adb("push", str(new_img), staged, timeout=300)
+        if rc != 0:
+            log(f"!! pushing the patched bootloader failed: {out.strip()}")
+            return
+        targets = [node]
+        try:
+            targets.append(self.by_name("bootloader_b"))
+        except CommandError:
+            pass
+        for t in targets:
+            rc, out = self.su("dd", f"if={staged}", f"of={t}", "bs=1M", timeout=300)
+            if rc != 0:
+                log(f"!! writing {t} failed: {out.strip()}")
+                log(f"!! restore with: adb -s {self.dev} shell su 0 dd of={t} bs=1M < {orig}")
+                return
+            log(f"-- {t} written")
+
+        back = self.device_region_sha(node, 0, psize)
+        self.su("rm", "-f", staged, timeout=30)
+        if back != want:
+            log(f"!! splash read-back MISMATCH ({back[:12]}… vs {want[:12]}…)")
+            log(f"!! restore with: adb -s {self.dev} shell su 0 dd of={node} bs=1M < {orig}")
+            return
+        log("-- boot splash written and verified")
+        log(f"-- rollback (restores the OEM splash): adb -s {self.dev} shell su 0 "
+            f"dd of={node} bs=1M < {orig}")
+
     def flash_net(self, log, prog=lambda p, t: None) -> None:
         """Write super + vbmeta over adb, with a read-back verify.
 
@@ -696,6 +804,10 @@ class Session:
         self.guard_or_die()
         assert self.image is not None and self.image_sha is not None
         self.connect(log)
+
+        # Splash first: this needs adb + root on a running system, and the box
+        # is rebooted at the end of the firmware flash.
+        self.flash_splash(log, prog)
 
         super_dev = self.by_name("super")
         vba = self.by_name("vbmeta_a")

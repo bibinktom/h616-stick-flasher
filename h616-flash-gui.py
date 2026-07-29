@@ -46,6 +46,8 @@ class Flasher(tk.Tk):
         self.do_backup = tk.BooleanVar(value=self.s.backup)
         self.use_sudo = tk.BooleanVar(value=self.s.use_sudo)
         self.allow_vendor = tk.BooleanVar(value=False)
+        self.splash = tk.StringVar(value=self.s.splash)
+        self.splash_src = tk.StringVar()
         self.usb_list: list[core.UsbDev] = []
 
         self._build_ui()
@@ -112,6 +114,19 @@ class Flasher(tk.Tk):
                        "vendor stack matches the board. Only needed in USB/FEL mode, where "
                        "a dead box cannot be asked what hardware it has.").pack(
             anchor="w", padx=12, pady=(0, 2))
+        sp = ttk.Frame(img)
+        sp.pack(fill="x", padx=12, pady=(2, 0))
+        ttk.Label(sp, text="Power-on splash:").pack(side="left")
+        for text, val in (("leave alone", "keep"), ("blank it", "blank"), ("replace", "image")):
+            ttk.Radiobutton(sp, text=text, value=val, variable=self.splash,
+                            command=self._pull).pack(side="left", padx=6)
+        ttk.Entry(sp, textvariable=self.splash_src, width=28).pack(side="left", padx=4)
+        ttk.Button(sp, text="…", width=3, command=self.pick_splash).pack(side="left")
+        ttk.Label(img, foreground="#666", wraplength=840, justify="left",
+                  text="The splash lives on the bootloader partition, not in super, so "
+                       "flashing firmware never changes it. Network mode only — it is "
+                       "spliced into the box's own bootloader volume, which must be read "
+                       "first, and fastboot cannot read.").pack(anchor="w", padx=12)
         ttk.Checkbutton(img, text="allow flashing an image whose vendor differs (dangerous)",
                         variable=self.allow_vendor, command=self._pull).pack(anchor="w", padx=12)
         self.img_status = ttk.Label(img, text="no image selected", foreground="#555",
@@ -152,6 +167,8 @@ class Flasher(tk.Tk):
         self.s.use_sudo = self.use_sudo.get()
         self.s.backup = self.do_backup.get()
         self.s.allow_vendor_change = self.allow_vendor.get()
+        self.s.splash = self.splash.get()
+        self.s.splash_source = Path(self.splash_src.get()) if self.splash_src.get() else None
         self.s.image = Path(self.image_path.get()) if self.image_path.get() else None
         self.s.vbmeta = Path(self.vbmeta_path.get()) if self.vbmeta_path.get() else None
         self.s.ref = Path(self.ref_path.get()) if self.ref_path.get() else None
@@ -302,6 +319,15 @@ class Flasher(tk.Tk):
                 self.vbmeta_path.set(str(g))
         self._go(self._verify)
 
+    def pick_splash(self):
+        p = filedialog.askopenfilename(title="Select a splash image",
+                                       filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp"),
+                                                  ("All files", "*")])
+        if p:
+            self.splash_src.set(p)
+            self.splash.set("image")
+            self._pull()
+
     def pick_vbmeta(self):
         p = filedialog.askopenfilename(title="Select vbmeta image", initialdir=str(core.IMAGE_DIR),
                                        filetypes=[("Disk images", "*.img"), ("All files", "*")])
@@ -351,6 +377,9 @@ class Flasher(tk.Tk):
         where = f"{self.s.ip} over adb" if self.s.mode == "net" else "the fastboot device"
         warn = ("\n\nDo not touch the USB cable or run any other fastboot command until "
                 "this finishes." if self.s.mode == "usb" else "")
+        if self.s.mode == "net" and self.s.splash != "keep":
+            warn += ("\n\nThe power-on splash will also be "
+                     + ("blanked." if self.s.splash == "blank" else "replaced."))
         if not messagebox.askyesno("Flash", f"Overwrite super + vbmeta on {where}?\n\n"
                                             f"{self.s.image.name}\n{self.s.image_sha}{warn}"):
             return

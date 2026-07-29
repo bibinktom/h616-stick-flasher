@@ -144,6 +144,10 @@ def header(s: Session) -> None:
     if s.mode == "usb" and s.ref:
         print(f"  ref dump: {s.ref.name}")
     print(f"  vendor  : {green('OK') if s.chip_ok else red('NOT confirmed')} — {s.chip_reason[:52]}")
+    sp = {"keep": dim("leave the OEM logo alone"),
+          "blank": green("blank the OEM logo"),
+          "image": green(f"replace with {s.splash_source.name if s.splash_source else red('(no file chosen)')}")}[s.splash]
+    print(f"  splash  : {sp}" + (dim("   (network mode only)") if s.mode == "usb" else ""))
     print(bold("─" * 68))
 
 
@@ -158,6 +162,7 @@ MENU = [
     ("8", "Select reference dump (vendor guard, USB mode)"),
     ("9", "Set box IP / identify"),
     ("c", "Check vendor against the live box (Network mode)"),
+    ("s", "Boot splash: keep / blank / replace"),
     ("f", "FLASH"),
     ("u", "Fix USB permissions (install udev rule)"),
     ("q", "Quit"),
@@ -274,12 +279,31 @@ def main() -> int:
             elif choice == "c":
                 s.check_vendor_against_device(log)
                 print(("  " + green("vendor OK")) if s.chip_ok else ("  " + red(s.chip_reason)))
+            elif choice == "s":
+                s.splash = {"keep": "blank", "blank": "image", "image": "keep"}[s.splash]
+                if s.splash == "image":
+                    pic = ask("  splash image (png/jpg/bmp, blank to cancel)")
+                    if pic and Path(pic).expanduser().is_file():
+                        s.splash_source = Path(pic).expanduser()
+                    else:
+                        if pic:
+                            print(red(f"  no such file: {pic}"))
+                        s.splash = "keep"
+                print("  boot splash -> " + {
+                    "keep": "unchanged (OEM logo stays)",
+                    "blank": "blank (the screen stays dark)",
+                    "image": f"replaced with {s.splash_source.name if s.splash_source else '?'}",
+                }[s.splash])
+
             elif choice == "f":
                 s.guard_or_die()
                 where = f"{s.ip} over adb" if s.mode == "net" else "the fastboot device"
                 print(yellow(f"\n  About to overwrite super + vbmeta on {where}"))
                 print(f"    image : {s.image}")
                 print(f"    sha256: {s.image_sha}")
+                if s.mode == "net" and s.splash != "keep":
+                    print("    splash: " + ("blanking the OEM logo" if s.splash == "blank"
+                                            else f"replacing with {s.splash_source.name}"))
                 if s.mode == "usb":
                     print(red("    Do not touch the USB cable or run any other fastboot "
                               "command until this finishes."))

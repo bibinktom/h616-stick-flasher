@@ -162,6 +162,58 @@ intended (`allow_vendor_change`), and have a recovery plan.
 
 ---
 
+## The power-on splash
+
+The vendor u-boot draws `bootlogo.bmp` off the `bootloader_a` FAT16 volume about
+a second before Android exists — on these boxes usually a "TV BOX" logo. It is
+**not in `super`**, so flashing firmware never changes it.
+
+That volume is outside the AVB chain (vbmeta covers boot / vendor_boot / dtbo
+and chains to vbmeta_system + vbmeta_vendor), so the bitmap can be swapped with
+no re-signing. u-boot itself lives in the boot package, not here, so even a
+mangled FAT costs you the splash, not the boot.
+
+| setting | result |
+|---|---|
+| `keep` *(default)* | leave it alone |
+| `blank` | all-black splash — the screen stays dark until the boot animation |
+| `image` | replace it with a picture of yours |
+
+Terminal: menu option `s`. GUI: the radio row under the image box. Either way
+the choice appears in the header and again in the confirmation, so it is never
+a surprise write.
+
+It runs **before** `super`, because the box is rebooted at the end of the flash
+and this step needs adb + root on a running system. A failure here is logged but
+does not abort the firmware flash.
+
+**Network mode only.** The replacement is spliced into the box's *own* bootloader
+volume along the existing FAT cluster chain, so that partition has to be read
+first — and fastboot cannot read. After a USB/FEL flash the tool says what it
+skipped.
+
+Because the file is rewritten along its existing chain, the replacement must be
+**byte-for-byte the same length** as the original — that is what lets the
+directory entry, filename casing, file size and cluster allocation stay
+untouched. So a new picture is spliced into the *existing* BMP header rather
+than encoded fresh. `blank` needs nothing installed; `image` accepts a BMP that
+already matches the geometry, and otherwise uses Pillow to convert (optional
+dependency, only for that case).
+
+Standalone, without flashing anything:
+
+```bash
+adb shell su 0 dd if=/dev/block/by-name/bootloader_a bs=1M > bl.img
+./h616_bootlogo.py inspect bl.img
+./h616_bootlogo.py blank   bl.img bl-new.img
+adb push bl-new.img /data/local/tmp/ && adb shell su 0 dd \
+    if=/data/local/tmp/bl-new.img of=/dev/block/by-name/bootloader_a bs=1M
+```
+
+Note `dd`'s own summary is printed on the *device*, so a naive pull lands ~83
+bytes of text past the end of the image; the flasher trims to the partition's
+real size, and you should too.
+
 ## Step by step — terminal
 
 ```bash
