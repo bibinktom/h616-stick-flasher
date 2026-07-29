@@ -345,6 +345,9 @@ class Session:
     chip_ok: bool = False
     chip_reason: str = "no image selected"
     _flashing: bool = False
+    # (path, mtime, size) of whatever image_sha/image_fp were computed from, so
+    # toggling mode re-runs the guard without re-hashing a multi-GB image.
+    _hashed: tuple[str, float, int] | None = None
 
     # ------------------------------------------------------------- adb
     @property
@@ -432,27 +435,35 @@ class Session:
             raise CommandError("select a super image first")
         p = self.image
 
-        prog(0, "hashing image…")
-        self.image_sha = sha256_file(
-            p, lambda d, t: prog(100 * d / t, f"hashing image… {100 * d // t}%"))
-        log(f"-- {p.name} sha256 {self.image_sha}")
-
-        sidecar = Path(str(p) + ".sha256")
-        if sidecar.exists():
-            want = sidecar.read_text().split()[0].strip()
-            if want != self.image_sha:
-                raise CommandError(
-                    f"{p.name} does not match its .sha256 sidecar!\n"
-                    f"  on disk : {self.image_sha}\n  expected: {want}\n"
-                    "Refusing to use it — re-download or rebuild the image.")
-            log("-- sidecar .sha256 MATCHES")
+        st = p.stat()
+        stamp = (str(p), st.st_mtime, st.st_size)
+        if self._hashed == stamp and self.image_sha and self.image_fp:
+            log(f"-- {p.name} already hashed ({self.image_sha[:12]}…)")
         else:
-            log("-- no .sha256 sidecar beside the image (integrity unverified)")
+            prog(0, "hashing image…")
+            self.image_sha = sha256_file(
+                p, lambda d, t: prog(100 * d / t, f"hashing image… {100 * d // t}%"))
+            log(f"-- {p.name} sha256 {self.image_sha}")
+
+            sidecar = Path(str(p) + ".sha256")
+            if sidecar.exists():
+                want = sidecar.read_text().split()[0].strip()
+                if want != self.image_sha:
+                    self._hashed = None
+                    raise CommandError(
+                        f"{p.name} does not match its .sha256 sidecar!\n"
+                        f"  on disk : {self.image_sha}\n  expected: {want}\n"
+                        "Refusing to use it — re-download or rebuild the image.")
+                log("-- sidecar .sha256 MATCHES")
+            else:
+                log("-- no .sha256 sidecar beside the image (integrity unverified)")
+
+            prog(0, "reading the vendor stack…")
+            self.image_fp = vendor_fingerprint(p)
+            log(f"-- image vendor fingerprint {self.image_fp[:16]}…")
+            self._hashed = stamp
 
         self.chip_ok, self.chip_reason = False, "not checked"
-        prog(0, "checking the WiFi/vendor stack…")
-        self.image_fp = vendor_fingerprint(p)
-        log(f"-- image vendor fingerprint {self.image_fp[:16]}…")
 
         if self.mode == "net":
             # Best possible check: compare against what is actually on the box.

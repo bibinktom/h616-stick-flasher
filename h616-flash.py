@@ -67,14 +67,30 @@ def confirm(prompt: str) -> bool:
     return ask(f"{prompt} (yes/no)", "no").lower() in ("y", "yes")
 
 
-def pick_file(prompt: str, start: Path) -> Path | None:
+def pick_file(prompt: str, start: Path, kind: str = "any") -> Path | None:
+    """Offer likely candidates, or accept a typed path.
+
+    kind="super"  hides vbmeta images, which are never a super
+    kind="vbmeta" shows vbmeta images first
+    Files reached twice through a symlink are collapsed, and a board-dump
+    directory full of boot/dtbo/env images is ranked below the real candidates
+    so they do not crowd them past the 20-item cap.
+    """
     opts, seen = [], set()
     for pat in ("*.img", "*/*.img", "*/*/*.img"):
         for c in sorted(start.glob(pat)):
-            if c in seen or ".sparse." in c.name:
+            real = c.resolve()
+            if real in seen or ".sparse." in c.name:
                 continue
-            seen.add(c)
+            if kind == "super" and "vbmeta" in c.name.lower():
+                continue
+            seen.add(real)
             opts.append(c)
+
+    def rank(c: Path) -> tuple:
+        want = "vbmeta" if kind == "vbmeta" else "super"
+        return (want not in c.name.lower(), str(c))
+    opts.sort(key=rank)
     opts = opts[:20]
     print(f"\n{bold(prompt)}  {dim(f'(looking in {start})')}")
     for i, c in enumerate(opts, 1):
@@ -104,7 +120,11 @@ def header(s: Session) -> None:
     print("\n" + bold("═" * 68))
     print(bold("  h616-stick-flasher") + dim("   Allwinner H616/H618 super + vbmeta"))
     print(bold("═" * 68))
-    print(f"  mode    : {'USB / FEL' if s.mode == 'usb' else 'Network  ' + (s.ip or '(no IP set)')}")
+    if s.mode == "net":
+        print(f"  mode    : {bold('Network')}     {dim('FLASH writes over adb')}")
+        print(f"  device  : {s.ip or red('no IP set — use option 9')}")
+    else:
+        print(f"  mode    : {bold('USB / FEL')}   {dim('FLASH writes over fastboot')}")
     if s.mode == "usb":
         fel, fb = core.find_usb(core.FEL_PID), core.find_usb(core.FASTBOOT_PID)
         if fb:
@@ -116,6 +136,8 @@ def header(s: Session) -> None:
         if (fel or fb) and s.use_sudo and not core.usb_writable(fel or fb):
             d += dim("  [sudo]")
         print(f"  device  : {d}")
+    if s.mode == "usb" and s.ip:
+        print(f"  saved IP: {dim(s.ip)}  {dim('(used in Network mode — option 1)')}")
     print(f"  image   : {s.image.name + '  ' + (s.image_sha[:12] + '…' if s.image_sha else red('unverified')) if s.image else dim('none selected')}")
     if s.vbmeta:
         print(f"  vbmeta  : {s.vbmeta.name}")
@@ -142,6 +164,25 @@ MENU = [
 ]
 
 
+def next_step(s: Session) -> str:
+    """What is still missing before FLASH will work."""
+    if not s.image:
+        return "6  — select the super image"
+    if s.mode == "net":
+        if not s.ip:
+            return "9  — set the box IP"
+        if not s.chip_ok:
+            return "c  — check the vendor stack against the box"
+        return "f  — FLASH  (over adb)"
+    if not core.find_usb(core.FASTBOOT_PID):
+        if core.find_usb(core.FEL_PID):
+            return "3  — FEL -> fastboot"
+        return "pinhole + power to enter FEL, then 2 to rescan"
+    if not s.chip_ok:
+        return "8  — select this box's own stock super dump (vendor guard)"
+    return "f  — FLASH  (over fastboot)"
+
+
 def main() -> int:
     if "--check" in sys.argv:
         print("Required tools:")
@@ -163,6 +204,7 @@ def main() -> int:
             greyed = (s.mode == "net" and key in ("2", "3", "4", "5", "8")) or \
                      (s.mode == "usb" and key == "c")
             print(dim(f"   {key}) {text}") if greyed else f"   {key}) {text}")
+        print(f"\n  {bold('next:')} {next_step(s)}")
         try:
             choice = input("\nchoice> ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -200,7 +242,7 @@ def main() -> int:
                     s.unlock(log)
                     print(green("  unlock returned OKAY — re-check with option 4"))
             elif choice == "6":
-                if p := pick_file("Select super image", core.IMAGE_DIR):
+                if p := pick_file("Select super image", core.IMAGE_DIR, kind="super"):
                     s.image = p
                     for guess in ("vbmeta-disabled.img", "vbmeta.img"):
                         g = p.parent / guess
@@ -209,17 +251,24 @@ def main() -> int:
                             print(dim(f"  vbmeta auto-selected: {g}"))
                     s.verify_image(log, prog)
             elif choice == "7":
-                if p := pick_file("Select vbmeta image", core.IMAGE_DIR):
+                if p := pick_file("Select vbmeta image", core.IMAGE_DIR, kind="vbmeta"):
                     s.vbmeta = p
             elif choice == "8":
                 print(dim("  The reference must be THIS box's own stock super dump.\n"
                           "  It is how we prove the image's vendor stack matches the board."))
-                if p := pick_file("Select reference dump", core.IMAGE_DIR):
+                if p := pick_file("Select reference dump", core.IMAGE_DIR, kind="super"):
                     s.ref = p
                     if s.image:
                         s.verify_image(log, prog)
             elif choice == "9":
                 s.ip = ask("  box IP", s.ip)
+                if s.ip and s.mode == "usb":
+                    print(dim("  An IP is only used in Network mode."))
+                    if ask("  switch to Network mode now? (yes/no)", "yes").lower() \
+                            in ("y", "yes"):
+                        s.mode = "net"
+                        if s.image:
+                            s.verify_image(log, prog)
                 if s.ip and confirm("  identify it now?"):
                     print("  " + s.identify(log))
             elif choice == "c":
